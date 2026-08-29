@@ -111,6 +111,27 @@ contract Handler is Test {
         } catch {}
     }
 
+    function disputeStalemateRefund(uint256 idSeed, uint256 warpSeed) external {
+        if (commissionIds.length == 0) return;
+        uint256 id = commissionIds[idSeed % commissionIds.length];
+        CommissionEscrow.Commission memory c = escrow.getCommission(id);
+        if (c.status != CommissionEscrow.Status.Disputed) {
+            // Raise a dispute first so this path gets exercised at all.
+            if (c.status != CommissionEscrow.Status.Active) return;
+            vm.prank(c.collector);
+            try escrow.raiseDispute(id) {}
+            catch {
+                return;
+            }
+        }
+
+        vm.warp(block.timestamp + escrow.DISPUTE_RESOLUTION_TIMEOUT() + 1 + bound(warpSeed, 0, 30 days));
+        try escrow.claimDisputeStalemateRefund(id) {
+            payoutCount[id] += 1;
+            outstandingAmount -= c.amount;
+        } catch {}
+    }
+
     function timeoutRefund(uint256 idSeed, uint256 warpSeed) external {
         if (commissionIds.length == 0) return;
         uint256 id = commissionIds[idSeed % commissionIds.length];

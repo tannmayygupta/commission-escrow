@@ -178,6 +178,55 @@ contract CommissionEscrowTest is Test {
         escrow.resolveDispute(id, false);
     }
 
+    /// @dev Regression test for an adversarial-audit finding: raiseDispute has no deadline gate,
+    ///      so a dispute can freeze a commission indefinitely if the arbiter never acts.
+    ///      claimDisputeStalemateRefund closes that liveness gap.
+    function test_check5_disputeStalemateRefundsCollectorIfArbiterNeverActs() public {
+        uint256 id = _createCommission();
+        vm.prank(artisan);
+        escrow.raiseDispute(id);
+
+        vm.warp(block.timestamp + escrow.DISPUTE_RESOLUTION_TIMEOUT() + 1);
+
+        uint256 collectorBalBefore = collector.balance;
+        escrow.claimDisputeStalemateRefund(id);
+
+        assertEq(collector.balance, collectorBalBefore + AMOUNT);
+        CommissionEscrow.Commission memory c = escrow.getCommission(id);
+        assertEq(uint8(c.status), uint8(CommissionEscrow.Status.Refunded));
+    }
+
+    function test_check5_disputeStalemateRefundCannotFireBeforeTimeout() public {
+        uint256 id = _createCommission();
+        vm.prank(collector);
+        escrow.raiseDispute(id);
+
+        vm.expectRevert(CommissionEscrow.DisputeTimeoutNotPassed.selector);
+        escrow.claimDisputeStalemateRefund(id);
+
+        vm.warp(block.timestamp + escrow.DISPUTE_RESOLUTION_TIMEOUT());
+        vm.expectRevert(CommissionEscrow.DisputeTimeoutNotPassed.selector);
+        escrow.claimDisputeStalemateRefund(id);
+    }
+
+    function test_check5_disputeStalemateRefundNotReachableFromActive() public {
+        uint256 id = _createCommission();
+        vm.expectRevert(CommissionEscrow.NotDisputed.selector);
+        escrow.claimDisputeStalemateRefund(id);
+    }
+
+    function test_check7_cannotClaimDisputeStalemateRefundTwice() public {
+        uint256 id = _createCommission();
+        vm.prank(artisan);
+        escrow.raiseDispute(id);
+        vm.warp(block.timestamp + escrow.DISPUTE_RESOLUTION_TIMEOUT() + 1);
+
+        escrow.claimDisputeStalemateRefund(id);
+
+        vm.expectRevert(CommissionEscrow.NotDisputed.selector);
+        escrow.claimDisputeStalemateRefund(id);
+    }
+
     function test_check5_arbiterCannotResolveOwnCommissionAsArtisan() public {
         uint256 id = _createCommission();
 

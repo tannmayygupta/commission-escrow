@@ -25,7 +25,13 @@ contract CommissionEscrow is AccessControl, ReentrancyGuard {
         uint256 amount;
         uint256 deadline;
         Status status;
+        uint256 disputedAt;
     }
+
+    /// @dev If an arbiter never resolves a raised dispute within this window, the collector can
+    ///      reclaim the funds — closing the griefing/DoS surface of an unresponsive arbiter
+    ///      permanently freezing money with no recourse.
+    uint256 public constant DISPUTE_RESOLUTION_TIMEOUT = 30 days;
 
     uint256 public nextCommissionId;
     mapping(uint256 => Commission) public commissions;
@@ -37,6 +43,7 @@ contract CommissionEscrow is AccessControl, ReentrancyGuard {
     event DisputeRaised(uint256 indexed id, address indexed raisedBy);
     event DisputeResolved(uint256 indexed id, bool releasedToArtisan, address recipient, uint256 amount);
     event TimeoutRefunded(uint256 indexed id, uint256 amount);
+    event DisputeStalemateRefunded(uint256 indexed id, uint256 amount);
 
     error NotAParty();
     error NotArtisan();
@@ -44,6 +51,7 @@ contract CommissionEscrow is AccessControl, ReentrancyGuard {
     error NotDisputed();
     error NotIndependentArbiter();
     error DeadlineNotPassed();
+    error DisputeTimeoutNotPassed();
     error DeadlineInPast();
     error ZeroValue();
     error InvalidArtisan();
@@ -66,7 +74,8 @@ contract CommissionEscrow is AccessControl, ReentrancyGuard {
             artisan: artisan,
             amount: msg.value,
             deadline: deadline,
-            status: Status.Active
+            status: Status.Active,
+            disputedAt: 0
         });
 
         emit CommissionCreated(id, msg.sender, artisan, msg.value, deadline);
@@ -97,6 +106,7 @@ contract CommissionEscrow is AccessControl, ReentrancyGuard {
         if (c.status != Status.Active) revert NotActive();
 
         c.status = Status.Disputed;
+        c.disputedAt = block.timestamp;
         emit DisputeRaised(id, msg.sender);
     }
 
@@ -129,6 +139,25 @@ contract CommissionEscrow is AccessControl, ReentrancyGuard {
         uint256 amount = c.amount;
 
         emit TimeoutRefunded(id, amount);
+
+        (bool ok,) = payable(c.collector).call{value: amount}("");
+        if (!ok) revert TransferFailed();
+    }
+
+    /// @notice If a dispute is raised but the arbiter never resolves it within
+    ///         DISPUTE_RESOLUTION_TIMEOUT, anyone can trigger a refund back to the collector —
+    ///         so an unresponsive or absent arbiter can never permanently freeze funds with no
+    ///         recourse. Only reachable from Disputed, never from Active (that path is
+    ///         claimTimeoutRefund) or a terminal state.
+    function claimDisputeStalemateRefund(uint256 id) external nonReentrant {
+        Commission storage c = commissions[id];
+        if (c.status != Status.Disputed) revert NotDisputed();
+        if (block.timestamp <= c.disputedAt + DISPUTE_RESOLUTION_TIMEOUT) revert DisputeTimeoutNotPassed();
+
+        c.status = Status.Refunded;
+        uint256 amount = c.amount;
+
+        emit DisputeStalemateRefunded(id, amount);
 
         (bool ok,) = payable(c.collector).call{value: amount}("");
         if (!ok) revert TransferFailed();

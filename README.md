@@ -25,13 +25,16 @@ delivery never confirmed, anyone can trigger a refund back to the collector.
   ┌───────────┐           │        ┌───────────┐
   │ Disputed  │           │        │ Refunded  │  (terminal)
   └─────┬─────┘           │        └───────────┘
-        │                 │
- resolveDispute()         │
- (ARBITER_ROLE only)      │
-        │                 ▼
-        └──────────▶┌───────────┐
-                     │ Released  │  (terminal)
-                     └───────────┘
+        │                 │              ▲
+ resolveDispute()         │              │
+ (ARBITER_ROLE only) ─────┼──────────────┘
+        │                 │   claimDisputeStalemateRefund()
+        │                 │   (anyone, arbiter never acted within
+        │                 │    DISPUTE_RESOLUTION_TIMEOUT)
+        ▼                 ▼
+  ┌───────────┐
+  │ Released  │  (terminal)
+  └───────────┘
 ```
 
 - **`createCommission(artisan, deadline)`** — payable. `msg.value` is locked into the contract
@@ -41,13 +44,18 @@ delivery never confirmed, anyone can trigger a refund back to the collector.
   is also wrapped in `nonReentrant`. This is the **only** path that pays the artisan — the
   collector has no function that can move funds to the artisan.
 - **`raiseDispute(id)`** — either the collector or the artisan (nobody else) can flag a
-  disagreement while `Active`, moving status to `Disputed`.
+  disagreement while `Active`, moving status to `Disputed` and recording `disputedAt`.
 - **`resolveDispute(id, releaseToArtisan)`** — restricted to `ARBITER_ROLE` via OpenZeppelin
   `AccessControl`. Neither the collector nor the artisan holds this role, so a dispute can never
   be settled unilaterally by either side. Pays out to whichever side the arbiter decides.
 - **`claimTimeoutRefund(id)`** — callable by anyone, but only pays out to the stored `collector`,
   and only once `block.timestamp > deadline` and the commission is still `Active` (never
-  `Disputed` — a raised dispute must go through the arbiter, not timeout).
+  `Disputed` — a raised dispute must go through the arbiter, or the stalemate fallback below,
+  not the plain timeout path).
+- **`claimDisputeStalemateRefund(id)`** — callable by anyone, but only pays out to the stored
+  `collector`, and only once a dispute has been `Disputed` for longer than
+  `DISPUTE_RESOLUTION_TIMEOUT` (30 days) with no arbiter action. Closes the liveness gap where an
+  unresponsive or absent arbiter could otherwise freeze funds forever.
 - Every fund-moving function requires a specific starting status and immediately moves to a
   terminal one (`Released`/`Refunded`), so no commission can ever pay out twice.
 
@@ -58,7 +66,7 @@ delivery never confirmed, anyone can trigger a refund back to the collector.
 | 1 | Escrow holds funds before work begins | `createCommission` is `payable`; `amount = msg.value` is stored and the ETH sits in the contract from that transaction. |
 | 2 | Release requires confirmed delivery | Only `confirmDelivery`, callable only by the stored `artisan`, moves funds to the artisan. The collector has no override. |
 | 3 | State updated before external transfer | Every fund-moving function sets `status` (and reads `amount` into a local) *before* the `.call{value:}`, plus `nonReentrant` on all of them. Proven by `test_check3_reentrancyCannotDrainContract`. |
-| 4 | Timeout produces an explicit refund path | `claimTimeoutRefund` is reachable by anyone once `deadline` passes on an `Active` commission. |
+| 4 | Timeout produces an explicit refund path | `claimTimeoutRefund` is reachable by anyone once `deadline` passes on an `Active` commission; `claimDisputeStalemateRefund` additionally covers the case where a dispute was raised but the arbiter never resolved it (see "Adversarial audit findings"). |
 | 5 | Disputes aren't resolved by either party alone | `resolveDispute` requires `ARBITER_ROLE` **and** explicitly reverts (`NotIndependentArbiter`) if `msg.sender` equals that commission's own `collector` or `artisan` — enforced by the contract itself, not merely assumed from how roles happen to be assigned at deploy time. See "Adversarial audit findings" below. |
 | 6 | Commission amount comes from value actually sent | `createCommission` takes no `amount` parameter — it literally cannot be set to anything other than `msg.value`. |
 | 7 | No double release | Each function requires a specific non-terminal `status` and immediately advances it; a second call reverts (`NotActive`/`NotDisputed`). |
@@ -81,16 +89,18 @@ the 8 scored checks. It found one real bug, since fixed:
   `test_check5_arbiterCannotResolveOwnCommissionAsCollector` and
   `test_check5_arbiterCannotResolveOwnCommissionAsArtisan` in `test/CommissionEscrow.t.sol`.
 
-## Known limitations
-
-- **`raiseDispute` has no deadline check.** A dispute can be raised even after the commission's
-  deadline has passed, which moves the commission to `Disputed` and makes `claimTimeoutRefund`
-  revert (`NotActive`) from then on. Recovery then depends entirely on the arbiter calling
-  `resolveDispute` — there is no fallback that lets the collector reclaim funds if a raised
-  dispute is simply never resolved. This is an accepted trust assumption on the arbiter role
-  (the same role check 5 already requires to be independent of both parties), not a fund-loss
-  bug, but it is worth knowing before assigning `ARBITER_ROLE` to an address that might go
-  unresponsive.
+- **A dispute could be frozen forever if the arbiter never acted.** `raiseDispute` has no
+  deadline gate, and once `Disputed`, `claimTimeoutRefund` is no longer reachable (it only fires
+  from `Active`). Previously there was no fallback at all, so an unresponsive or absent arbiter
+  could permanently freeze a commission's funds with neither party able to recover them — a real
+  liveness/griefing gap. Fixed by adding `claimDisputeStalemateRefund`, which anyone can call
+  once a dispute has sat unresolved for longer than `DISPUTE_RESOLUTION_TIMEOUT` (30 days),
+  refunding the collector. Regression tests:
+  `test_check5_disputeStalemateRefundsCollectorIfArbiterNeverActs`,
+  `test_check5_disputeStalemateRefundCannotFireBeforeTimeout`,
+  `test_check5_disputeStalemateRefundNotReachableFromActive`, and
+  `test_check7_cannotClaimDisputeStalemateRefundTwice` — plus the invariant fuzz suite's handler
+  now exercises this path as part of its 128,000 randomized calls.
 
 ## Beyond-brief feature: fuzz + invariant testing
 
@@ -115,21 +125,23 @@ Ran 1 test for test/CommissionEscrow.invariant.t.sol:CommissionEscrowInvariantTe
 CommissionEscrowInvariantTest invariants:
 [PASS] invariant_balanceCoversOutstandingCommissions
 [PASS] invariant_noCommissionPaidTwice
- CommissionEscrowInvariantTest invariants (runs: 256, calls: 128000, reverts: 74)
+ CommissionEscrowInvariantTest invariants (runs: 256, calls: 128000, reverts: 56)
 
-╭----------+-------------------+-------+---------+----------╮
-| Contract | Selector          | Calls | Reverts | Discards |
-+===========================================================+
-| Handler  | confirmDelivery   | 32058 | 0       | 0        |
-|----------+-------------------+-------+---------+----------|
-| Handler  | createCommission  | 32049 | 74      | 0        |
-|----------+-------------------+-------+---------+----------|
-| Handler  | disputeAndResolve | 31850 | 0       | 0        |
-|----------+-------------------+-------+---------+----------|
-| Handler  | timeoutRefund     | 32043 | 0       | 0        |
-╰----------+-------------------+-------+---------+----------╯
+╭----------+------------------------+-------+---------+----------╮
+| Contract | Selector               | Calls | Reverts | Discards |
++================================================================+
+| Handler  | confirmDelivery        | 25808 | 0       | 0        |
+|----------+------------------------+-------+---------+----------|
+| Handler  | createCommission       | 25568 | 56      | 0        |
+|----------+------------------------+-------+---------+----------|
+| Handler  | disputeAndResolve      | 25574 | 0       | 0        |
+|----------+------------------------+-------+---------+----------|
+| Handler  | disputeStalemateRefund | 25573 | 0       | 0        |
+|----------+------------------------+-------+---------+----------|
+| Handler  | timeoutRefund          | 25477 | 0       | 0        |
+╰----------+------------------------+-------+---------+----------╯
 
-Suite result: ok. 1 passed; 0 failed; 0 skipped; finished in 33.90s (33.89s CPU time)
+Suite result: ok. 1 passed; 0 failed; 0 skipped; finished in 27.18s (27.17s CPU time)
 ```
 
 256 runs × 500 calls each (128,000 total calls, `createCommission` reverts are expected —
@@ -140,7 +152,7 @@ violations.
 
 ```shell
 forge build
-forge test          # 17 example tests (checks 1–7) + the invariant suite (18 total)
+forge test          # 23 example tests (checks 1–7) + the invariant suite (24 total)
 forge test -vvv      # verbose, useful for the reentrancy attack test
 ```
 
